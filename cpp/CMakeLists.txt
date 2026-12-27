@@ -9,7 +9,15 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # supplies EB_PREGENERATED_DIR, while the original development tree can regenerate
 # instruction sources. Only that latter path needs Python plus assembler tools.
 option(EB_BUILD_FRONTEND "Build the SDL2/OpenGL desktop executable" ON)
+option(EB_BUILD_VITA "Build the PlayStation Vita executable and VPK" OFF)
+option(EB_FAST_NATIVE_COMPOSITION "Use guarded layer-major native PPU composition" OFF)
+option(EB_FAST_MEMORY_ACCESS "Use direct ROM reads and guarded aggregate instruction fetches" OFF)
+option(EB_FAST_EVENT_SCHEDULER "Cache event-free raster scheduler intervals" OFF)
+option(EB_BATCH_APU_CLOCKS "Synchronize APU clocks at mailbox and session barriers" OFF)
+option(EB_FAST_HOOK_DISPATCH "Reject unrelated PCs before calling native sprite services" OFF)
+option(EB_COMPACT_SPC_DISPATCH "Use compact source-site SPC dispatch instead of routine switches" OFF)
 option(EB_BUILD_TESTS "Build CPU and hardware verification programs" ON)
+option(EB_BUILD_BENCHMARKS "Build synthetic host performance benchmarks" OFF)
 option(EB_GAMEPLAY_AUDIT "Instrument ordered hardware accesses for runtime differential checks" OFF)
 set(EB_PREGENERATED_DIR "" CACHE PATH "Compile existing generated C++ without assembly source or assembler tools")
 if(NOT EB_PREGENERATED_DIR OR EB_BUILD_TESTS)
@@ -121,8 +129,14 @@ set_target_properties(eb_game_runtime PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATC
 add_dependencies(eb_game_runtime eb_generate)
 set(EB_CORE_GENERATED_SOURCES ${EB_GENERATED_SOURCES})
 list(REMOVE_ITEM EB_CORE_GENERATED_SOURCES "${EB_GENERATED_DIR}/audio_driver_instructions.cpp")
-add_library(eb_audio STATIC src/spc700_audio_cpu.cpp
-    "${EB_GENERATED_DIR}/audio_driver_instructions.cpp")
+set(EB_AUDIO_DISPATCH_SOURCE "${EB_GENERATED_DIR}/audio_driver_instructions.cpp")
+if(EB_COMPACT_SPC_DISPATCH)
+    set(EB_AUDIO_DISPATCH_SOURCE "${EB_GENERATED_DIR}/compact_audio_dispatch.cpp")
+    if(NOT EXISTS "${EB_GENERATED_DIR}/compact_spc_sites.inc")
+        message(FATAL_ERROR "Compact SPC dispatch requires regenerated compact_spc_sites.inc")
+    endif()
+endif()
+add_library(eb_audio STATIC src/spc700_audio_cpu.cpp "${EB_AUDIO_DISPATCH_SOURCE}")
 target_include_directories(eb_audio PUBLIC include "${EB_GENERATED_DIR}")
 add_dependencies(eb_audio eb_generate)
 add_library(eb_core STATIC
@@ -146,6 +160,21 @@ add_library(eb_core STATIC
     src/actor_fade_service.cpp src/enemy_sprite_preparation.cpp
     ${EB_CORE_GENERATED_SOURCES})
 add_dependencies(eb_core eb_generate)
+if(EB_FAST_NATIVE_COMPOSITION)
+    target_compile_definitions(eb_core PRIVATE EB_FAST_NATIVE_COMPOSITION)
+endif()
+if(EB_FAST_MEMORY_ACCESS)
+    target_compile_definitions(eb_core PRIVATE EB_FAST_MEMORY_ACCESS)
+endif()
+if(EB_FAST_EVENT_SCHEDULER)
+    target_compile_definitions(eb_core PRIVATE EB_FAST_EVENT_SCHEDULER)
+endif()
+if(EB_FAST_HOOK_DISPATCH)
+    target_compile_definitions(eb_core PRIVATE EB_FAST_HOOK_DISPATCH)
+endif()
+if(EB_BATCH_APU_CLOCKS)
+    target_compile_definitions(eb_core PRIVATE EB_BATCH_APU_CLOCKS)
+endif()
 if(EB_GAMEPLAY_AUDIT)
     target_compile_definitions(eb_core PUBLIC EB_GAMEPLAY_AUDIT)
 endif()
@@ -321,10 +350,129 @@ if(EB_BUILD_FRONTEND)
         DESTINATION share/eb_cpp/icons)
 endif()
 
+# The Vita frontend avoids the desktop OpenGL/ImGui stack. It presents the
+# existing 256x224 framebuffer through SDL_Renderer and reads Vita controls.
+if(EB_BUILD_VITA)
+    find_package(SDL2 CONFIG QUIET)
+    if(NOT TARGET SDL2::SDL2)
+        find_path(EB_VITA_SDL2_INCLUDE_DIR SDL.h
+            PATHS "$ENV{VITASDK}/arm-vita-eabi/include/SDL2" REQUIRED NO_DEFAULT_PATH)
+        find_library(EB_VITA_SDL2_LIBRARY NAMES SDL2
+            PATHS "$ENV{VITASDK}/arm-vita-eabi/lib" REQUIRED NO_DEFAULT_PATH)
+        add_library(SDL2::SDL2 UNKNOWN IMPORTED)
+        set_target_properties(SDL2::SDL2 PROPERTIES
+            IMPORTED_LOCATION "${EB_VITA_SDL2_LIBRARY}"
+            INTERFACE_INCLUDE_DIRECTORIES "${EB_VITA_SDL2_INCLUDE_DIR}")
+    endif()
+    add_executable(eb_vita ../vita/src/main.cpp src/audio_output.cpp src/input_replay.cpp)
+    target_compile_options(eb_vita PRIVATE -O3 -fomit-frame-pointer)
+    target_link_options(eb_vita PRIVATE -Wl,--gc-sections)
+    target_include_directories(eb_vita PRIVATE include)
+    target_compile_definitions(eb_vita PRIVATE SDL_MAIN_HANDLED EB_VITA_PLATFORM=1
+        "EB_VITA_BUILD_TYPE=\"$<CONFIG>\""
+        EB_VITA_COMPACT_SPC_DISPATCH=$<BOOL:${EB_COMPACT_SPC_DISPATCH}>)
+    target_link_libraries(eb_vita PRIVATE
+        eb_session eb_assets eb_native_asset_profiles SDL2::SDL2
+        SceAppMgr_stub SceAppUtil_stub SceAudio_stub SceAudioIn_stub
+        SceCommonDialog_stub SceCtrl_stub SceDisplay_stub SceGxm_stub
+        SceHid_stub SceIofilemgr_stub SceMotion_stub ScePower_stub
+        # Keep VitaSDK's pthread-embedded symbols visible to libstdc++'s gthread probe.
+        -Wl,--whole-archive pthread -Wl,--no-whole-archive
+        SceProcessmgr_stub SceSysmodule_stub SceKernelThreadMgr_stub SceTouch_stub m)
+    add_dependencies(eb_vita eb_generate)
+    vita_create_self(eboot.bin eb_vita)
+    vita_create_vpk(PhaseDistorter.vpk DPDJ00001 eboot.bin
+        VERSION "01.01" NAME "Phase Distorter"
+        FILE "${CMAKE_CURRENT_SOURCE_DIR}/../vita/sce_sys/icon0.png" sce_sys/icon0.png
+        FILE "${CMAKE_CURRENT_SOURCE_DIR}/../vita/sce_sys/livearea/contents/bg.png" sce_sys/livearea/contents/bg.png
+        FILE "${CMAKE_CURRENT_SOURCE_DIR}/../vita/sce_sys/livearea/contents/startup.png" sce_sys/livearea/contents/startup.png
+        FILE "${CMAKE_CURRENT_SOURCE_DIR}/../vita/sce_sys/livearea/contents/template.xml" sce_sys/livearea/contents/template.xml)
+endif()
+
 # Register only synthetic, asset-free checks in default CTest. Optional route
 # and scene executables are built below but require an explicit local pack.
 if(EB_BUILD_TESTS)
     enable_testing()
+    add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/apu_sync_under_test.inc"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/generate_apu_sync_test.py"
+            --source "${CMAKE_CURRENT_SOURCE_DIR}/src/snes_bus.cpp"
+            --output "${CMAKE_CURRENT_BINARY_DIR}/apu_sync_under_test.inc"
+        DEPENDS src/snes_bus.cpp tests/generate_apu_sync_test.py VERBATIM)
+    add_executable(apu_clock_batch_tests tests/apu_clock_batch_tests.cpp "${CMAKE_CURRENT_BINARY_DIR}/apu_sync_under_test.inc")
+    target_include_directories(apu_clock_batch_tests PRIVATE include "${CMAKE_CURRENT_BINARY_DIR}")
+    target_compile_definitions(apu_clock_batch_tests PRIVATE EB_BATCH_APU_CLOCKS)
+    target_link_libraries(apu_clock_batch_tests PRIVATE eb_audio eb_dsp)
+    add_dependencies(apu_clock_batch_tests eb_generate)
+    add_test(NAME apu_clock_batch_tests COMMAND apu_clock_batch_tests)
+    add_executable(runtime_timing_tests tests/runtime_timing_tests.cpp)
+    target_include_directories(runtime_timing_tests PRIVATE include)
+    target_compile_definitions(runtime_timing_tests PRIVATE EB_RUNTIME_TIMING)
+    add_test(NAME runtime_timing_tests COMMAND runtime_timing_tests)
+    add_executable(runtime_timing_disabled_tests tests/runtime_timing_tests.cpp)
+    target_include_directories(runtime_timing_disabled_tests PRIVATE include)
+    add_test(NAME runtime_timing_disabled_tests COMMAND runtime_timing_disabled_tests)
+    add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/scheduler_under_test.inc" "${CMAKE_CURRENT_BINARY_DIR}/rom_fetch_under_test.inc"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/generate_scheduler_test.py"
+            --source "${CMAKE_CURRENT_SOURCE_DIR}/src/snes_bus.cpp"
+            --output "${CMAKE_CURRENT_BINARY_DIR}/scheduler_under_test.inc"
+            --fetch-output "${CMAKE_CURRENT_BINARY_DIR}/rom_fetch_under_test.inc"
+        DEPENDS src/snes_bus.cpp tests/generate_scheduler_test.py VERBATIM)
+    add_executable(scheduler_fastpath_tests tests/scheduler_fastpath_tests.cpp "${CMAKE_CURRENT_BINARY_DIR}/scheduler_under_test.inc")
+    target_include_directories(scheduler_fastpath_tests PRIVATE include "${CMAKE_CURRENT_BINARY_DIR}")
+    target_compile_definitions(scheduler_fastpath_tests PRIVATE EB_FAST_EVENT_SCHEDULER)
+    add_test(NAME scheduler_fastpath_tests COMMAND scheduler_fastpath_tests)
+    add_executable(memory_fastpath_tests tests/memory_fastpath_tests.cpp "${CMAKE_CURRENT_BINARY_DIR}/rom_fetch_under_test.inc")
+    target_include_directories(memory_fastpath_tests PRIVATE include "${CMAKE_CURRENT_BINARY_DIR}")
+    target_compile_definitions(memory_fastpath_tests PRIVATE EB_FAST_MEMORY_ACCESS EB_GAMEPLAY_AUDIT)
+    add_test(NAME memory_fastpath_tests COMMAND memory_fastpath_tests)
+    add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/native_hook_dispatch_under_test.inc"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/generate_native_hook_test.py"
+            --source "${CMAKE_CURRENT_SOURCE_DIR}/src/snes_bus.cpp"
+            --output "${CMAKE_CURRENT_BINARY_DIR}/native_hook_dispatch_under_test.inc"
+        DEPENDS src/snes_bus.cpp tests/generate_native_hook_test.py VERBATIM)
+    add_executable(native_hook_dispatch_tests tests/native_hook_dispatch_tests.cpp
+        "${CMAKE_CURRENT_BINARY_DIR}/native_hook_dispatch_under_test.inc")
+    target_include_directories(native_hook_dispatch_tests PRIVATE include "${CMAKE_CURRENT_BINARY_DIR}")
+    target_compile_definitions(native_hook_dispatch_tests PRIVATE EB_FAST_HOOK_DISPATCH)
+    add_test(NAME native_hook_dispatch_tests COMMAND native_hook_dispatch_tests)
+    add_executable(native_color_math_tests tests/native_color_math_tests.cpp)
+    target_include_directories(native_color_math_tests PRIVATE include src)
+    add_test(NAME native_color_math_tests COMMAND native_color_math_tests)
+    add_executable(native_ppu_fastpath_tests tests/native_ppu_fastpath_tests.cpp)
+    target_include_directories(native_ppu_fastpath_tests PRIVATE src)
+    target_link_libraries(native_ppu_fastpath_tests PRIVATE eb_core)
+    add_test(NAME native_ppu_fastpath_tests COMMAND native_ppu_fastpath_tests)
+    set_tests_properties(native_ppu_fastpath_tests PROPERTIES SKIP_RETURN_CODE 77)
+    add_executable(core_fastpath_differential tests/core_fastpath_differential.cpp src/input_replay.cpp)
+    target_link_libraries(core_fastpath_differential PRIVATE eb_session eb_assets)
+    add_library(spc_dispatch_reference OBJECT "${EB_GENERATED_DIR}/audio_driver_instructions.cpp")
+    target_include_directories(spc_dispatch_reference PRIVATE include "${EB_GENERATED_DIR}")
+    target_compile_definitions(spc_dispatch_reference PRIVATE execute_translated_audio_instruction=execute_reference_audio_instruction)
+    add_dependencies(spc_dispatch_reference eb_generate)
+    add_executable(compact_spc_dispatch_tests tests/compact_spc_dispatch_tests.cpp
+        "${EB_GENERATED_DIR}/compact_audio_dispatch.cpp" $<TARGET_OBJECTS:spc_dispatch_reference>)
+    target_include_directories(compact_spc_dispatch_tests PRIVATE include "${EB_GENERATED_DIR}")
+    add_dependencies(compact_spc_dispatch_tests eb_generate)
+    add_test(NAME compact_spc_dispatch_tests COMMAND compact_spc_dispatch_tests)
+    add_library(spc_dispatch_compact_reference OBJECT "${EB_GENERATED_DIR}/compact_audio_dispatch.cpp")
+    target_include_directories(spc_dispatch_compact_reference PRIVATE include "${EB_GENERATED_DIR}")
+    target_compile_definitions(spc_dispatch_compact_reference PRIVATE execute_translated_audio_instruction=execute_compact_audio_instruction)
+    add_dependencies(spc_dispatch_compact_reference eb_generate)
+    add_executable(compact_spc_execution_tests tests/compact_spc_execution_tests.cpp
+        $<TARGET_OBJECTS:spc_dispatch_reference> $<TARGET_OBJECTS:spc_dispatch_compact_reference>)
+    target_link_libraries(compact_spc_execution_tests PRIVATE eb_audio eb_dsp)
+    add_test(NAME compact_spc_execution_tests COMMAND compact_spc_execution_tests)
+    add_executable(vita_experiment_options_tests tests/vita_experiment_options_tests.cpp)
+    target_include_directories(vita_experiment_options_tests PRIVATE include)
+    add_test(NAME vita_experiment_options_tests COMMAND vita_experiment_options_tests)
+    add_executable(ppu_sprite_flags_tests tests/ppu_sprite_flags_tests.cpp)
+    target_link_libraries(ppu_sprite_flags_tests PRIVATE eb_core)
+    add_test(NAME ppu_sprite_flags_tests COMMAND ppu_sprite_flags_tests)
+    add_executable(composition_stride_differential tests/composition_stride_differential.cpp src/input_replay.cpp)
+    target_link_libraries(composition_stride_differential PRIVATE eb_session eb_assets)
+    add_executable(ppu_hotpath_tests tests/ppu_hotpath_tests.cpp)
+    target_include_directories(ppu_hotpath_tests PRIVATE src)
+    add_test(NAME ppu_hotpath_tests COMMAND ppu_hotpath_tests)
     add_executable(background_row_tests tests/background_row_tests.cpp)
     target_link_libraries(background_row_tests PRIVATE eb_core)
     add_test(NAME background_row_tests COMMAND background_row_tests)
@@ -571,6 +719,13 @@ if(EB_BUILD_TESTS)
     add_executable(snes_audio_dsp_tests tests/snes_audio_dsp_tests.cpp)
     target_link_libraries(snes_audio_dsp_tests PRIVATE eb_dsp)
     add_test(NAME snes_audio_dsp_tests COMMAND snes_audio_dsp_tests)
+    add_executable(spc_timer_step_tests tests/spc_timer_step_tests.cpp)
+    target_include_directories(spc_timer_step_tests PRIVATE src)
+    add_test(NAME spc_timer_step_tests COMMAND spc_timer_step_tests)
+    add_executable(dsp_output_differential_tests tests/dsp_output_differential_tests.cpp)
+    target_include_directories(dsp_output_differential_tests PRIVATE external/spc_dsp)
+    target_link_libraries(dsp_output_differential_tests PRIVATE eb_dsp)
+    add_test(NAME dsp_output_differential_tests COMMAND dsp_output_differential_tests)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/game_smoke.cpp")
         add_executable(game_smoke tests/game_smoke.cpp)
         target_link_libraries(game_smoke PRIVATE eb_core eb_dsp eb_assets)
@@ -1041,4 +1196,15 @@ endif()
 
 if(TARGET eb_cpp)
     target_link_libraries(eb_cpp PRIVATE eb_native_session)
+endif()
+
+if(EB_BUILD_BENCHMARKS)
+    add_executable(spc_timer_benchmark benchmarks/spc_timer_benchmark.cpp)
+    target_include_directories(spc_timer_benchmark PRIVATE src)
+    add_executable(dsp_output_benchmark benchmarks/dsp_output_benchmark.cpp)
+    target_link_libraries(dsp_output_benchmark PRIVATE eb_dsp)
+    add_executable(native_color_benchmark benchmarks/native_color_benchmark.cpp)
+    target_include_directories(native_color_benchmark PRIVATE include src)
+    add_executable(native_composition_benchmark benchmarks/native_composition_benchmark.cpp)
+    target_link_libraries(native_composition_benchmark PRIVATE eb_core)
 endif()

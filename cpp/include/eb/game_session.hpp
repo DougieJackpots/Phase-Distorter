@@ -1,10 +1,13 @@
 #pragma once
 
 #include "eb/game_version.hpp"
+#include "eb/runtime_timing.hpp"
+#include "eb/composition_policy.hpp"
 #include "eb/session_diagnostics.hpp"
 #include "eb/logical_clock_policy.hpp"
 #include "eb/presentation_frame.hpp"
 #include <cstdint>
+#include <array>
 #include <functional>
 #include <memory>
 #include <span>
@@ -15,7 +18,7 @@ namespace eb {
 class GameDebug;
 
 // Owns one game's hardware, translated processors, audio synthesis and debug
-// commands. Simulation receives explicit controller input and has no host clock,
+// commands. Simulation receives explicit controller input and is not driven by a host clock,
 // SDL window, physical input polling, file access, or presentation-rate policy.
 class GameSession {
   public:
@@ -53,7 +56,21 @@ class GameSession {
     LogicalClockPolicy logical_clock_policy() const;
     void observe_completed_frames(FrameObserver observer);
 
+    // Optional sampled host timings, excluded from snapshots and game clocks.
+    bool session_unit_optimised() const noexcept;
+    bool dsp_unit_optimised() const noexcept;
+    void set_core_fast_paths(bool memory,bool scheduler,bool composition=true);
+    unsigned compiled_core_fast_paths() const;
+    bool compiled_fast_hook_dispatch() const;
+    bool compiled_apu_batching() const;
+    std::array<std::uint64_t,2> native_composition_counts() const;
+    void set_composition_stride(unsigned stride);
+    CompositionStats composition_stats() const;
+    void enable_runtime_timing(bool enabled);
+    RuntimeTiming last_runtime_timing() const;
     std::vector<std::int16_t> take_audio_samples();
+    // Recycle the caller's previous sample buffer instead of allocating per frame.
+    void take_audio_samples(std::vector<std::int16_t>& destination);
     std::span<std::uint8_t> save_memory();
     std::span<const std::uint8_t> save_memory() const;
     SessionDiagnostics diagnostics(bool include_registers = false) const;

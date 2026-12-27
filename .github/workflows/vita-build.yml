@@ -1,0 +1,55 @@
+name: Vita VPK
+
+on:
+  push:
+    branches:
+      - main
+      - "vita-*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  worker-tests:
+    name: Host-test multicore worker queues
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run worker contract tests
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -pthread \
+            vita/tests/multicore_pipeline_tests.cpp \
+            -o /tmp/vita-multicore-pipeline-tests
+          /tmp/vita-multicore-pipeline-tests
+
+  build-vita:
+    name: Build PS Vita VPK
+    runs-on: ubuntu-latest
+    needs: worker-tests
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build with the official VitaSDK image
+        run: |
+          docker run --rm \
+            --volume "$GITHUB_WORKSPACE:/workspace" \
+            --workdir /workspace \
+            vitasdk/vitasdk:2026.08 \
+            bash -lc '
+              set -euo pipefail
+              apt-get update
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends cmake python3 cc65
+              export VITASDK="${VITASDK:-/usr/local/vitasdk}"
+              export PATH="$VITASDK/bin:$PATH"
+              BUILD_DIR=/workspace/build-vita JOBS=2 bash vita/build.sh
+            '
+      - name: Upload VPK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Phase-Distorter-Vita-${{ github.sha }}
+          path: build-vita/phase-distorter-core/PhaseDistorter.vpk
+          if-no-files-found: error
+          retention-days: 30

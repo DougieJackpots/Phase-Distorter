@@ -1,4 +1,7 @@
+#include "eb/native_hook_sites.hpp"
+#include "eb/main_cpu_65816.hpp"
 #include "eb/snes_bus.hpp"
+#include "eb/runtime_timing.hpp"
 #include "eb/photosensitivity_filter.hpp"
 #include "eb/threed_npc_restoration.hpp"
 #include "eb/snapshot_archive.hpp"
@@ -13,10 +16,16 @@ namespace {
 constexpr bool giygas_group(unsigned group) { return (group >= 476 && group <= 480) || group == 483; }
 }
 void SnesBus::snapshot_io(SnapshotArchive &archive) {
+    if (!archive.loading())
+        synchronize_audio();
+    else
+        apu_clock_batch_ = {};
     bool host = bool(host_sprites_), native = bool(native_sprite_runtime_);
     bool effects = bool(native_sprite_effects_), stationary = native_stationary_sprites_enabled_;
     archive(host, native, effects, stationary);
     if (archive.loading()) {
+        hardware_event_cache_.invalidate();
+        composition_policy_ = {}; // Host-only settings are never loaded from machine snapshots.
         if (effects != native || (stationary && !native))
             throw std::runtime_error("Invalid snapshot native sprite ownership");
         // Immutable content and service references come from this cartridge.
@@ -162,14 +171,75 @@ bool SnesBus::try_execute_clock_operation(MainCpu65816 &cpu) {
            native_actor_fades_.try_execute(cpu, *this);
 }
 
+bool SnesBus::compiled_fast_hook_dispatch() noexcept {
+#ifdef EB_FAST_HOOK_DISPATCH
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool SnesBus::compiled_apu_batching() noexcept {
+#if defined(EB_BATCH_APU_CLOCKS) && !defined(EB_GAMEPLAY_AUDIT)
+    return true;
+#else
+    return false;
+#endif
+}
+
+void SnesBus::begin_audio_batch() {
+#if defined(EB_BATCH_APU_CLOCKS) && !defined(EB_GAMEPLAY_AUDIT)
+    if (advance_audio_master_clocks && !debug_read_wram && !debug_write_wram && !debug_read_rom)
+        apu_clock_batch_.begin(advance_audio_master_clocks);
+#endif
+}
+
+void SnesBus::end_audio_batch() {
+#ifdef EB_BATCH_APU_CLOCKS
+    apu_clock_batch_.end(advance_audio_master_clocks);
+#endif
+}
+
+void SnesBus::cancel_audio_batch() noexcept {
+#ifdef EB_BATCH_APU_CLOCKS
+    apu_clock_batch_.cancel();
+#endif
+}
+
+void SnesBus::synchronize_audio() {
+#ifdef EB_BATCH_APU_CLOCKS
+    apu_clock_batch_.synchronize(advance_audio_master_clocks);
+#endif
+}
+
+void SnesBus::advance_audio_time(unsigned clocks) {
+#ifdef EB_BATCH_APU_CLOCKS
+    apu_clock_batch_.advance(clocks, advance_audio_master_clocks);
+#else
+    if (advance_audio_master_clocks)
+        advance_audio_master_clocks(clocks);
+#endif
+}
+
 bool SnesBus::try_execute_native_sprite_operation(MainCpu65816 &cpu) {
     if (!native_sprite_runtime_)
         return false;
+#ifdef EB_FAST_HOOK_DISPATCH
+    const auto pc=native_hook_sites::normalize(cpu.program_counter);
+    if (native_hook_sites::may_effect(pc)&&native_sprite_effects_->try_execute(cpu,*this,*native_sprite_runtime_))
+        return true;
+    // Do not gate this call by PC: transaction cleanup and regional
+    // validation also matter away from service entries.
+    if (native_sprite_runtime_->try_execute(cpu,*this))return true;
+    return native_hook_sites::may_draw(native_hook_sites::normalize(cpu.program_counter))&&
+        try_native_sprite_draw(cpu,*this,*native_sprite_runtime_,scene_renderer_);
+#else
     if (native_sprite_effects_->try_execute(cpu, *this, *native_sprite_runtime_))
         return true;
     if (native_sprite_runtime_->try_execute(cpu, *this))
         return true;
     return try_native_sprite_draw(cpu, *this, *native_sprite_runtime_, scene_renderer_);
+#endif
 }
 
 bool SnesBus::wait_for_native_actor_tick(std::uint32_t pc) {
@@ -293,6 +363,9 @@ uint8_t SnesBus::read_byte(uint32_t address) {
         value = save_ram[((bank & 0x1f) * 0x2000 + bank_offset - 0x6000) % save_ram.size()];
     else if ((bank & 0x40) != 0 || bank_offset >= 0x8000) {
         // SNES mirrors non-power-of-two ROMs by address-line folding.
+#ifdef EB_FAST_MEMORY_ACCESS
+        const auto offset=detail::rom_offset(address,cartridge_rom_.size(),fast_memory_access_);
+#else
         size_t index = address & 0x3fffff, size = cartridge_rom_.size(), base = 0, mask = 0x200000;
         while (index >= size && mask) {
             if (index & mask) {
@@ -305,6 +378,7 @@ uint8_t SnesBus::read_byte(uint32_t address) {
             mask >>= 1;
         }
         const unsigned offset = (base + index) % cartridge_rom_.size();
+#endif
         value = cartridge_rom_[offset];
         if (restore_threed_npcs_)
             value = restored_threed_npc_byte(threed_npc_table_offset(game_version_), offset, value);
@@ -317,6 +391,39 @@ uint8_t SnesBus::read_byte(uint32_t address) {
         observe_bus_access(false, address, value);
 #endif
     return value;
+}
+
+unsigned SnesBus::compiled_core_fast_paths() noexcept {
+    unsigned result=0;
+#ifdef EB_FAST_MEMORY_ACCESS
+    result|=1;
+#endif
+#ifdef EB_FAST_EVENT_SCHEDULER
+    result|=2;
+#endif
+#ifdef EB_FAST_NATIVE_COMPOSITION
+    result|=4;
+#endif
+    return result;
+}
+
+bool SnesBus::try_fetch_rom_instruction(std::uint32_t address,unsigned length,unsigned& extra) {
+#ifdef EB_FAST_MEMORY_ACCESS
+    if(!fast_memory_access_||debug_read_rom)return false;
+#ifdef EB_GAMEPLAY_AUDIT
+    if(observe_bus_access)return false;
+#endif
+    const auto plan=detail::rom_fetch_plan(address,length,cartridge_rom_.size(),cpu_io_registers_[13]&1);
+    if(!plan.accepted)return false;
+    auto value=cartridge_rom_[plan.last_offset];
+    if(restore_threed_npcs_)
+        value=restored_threed_npc_byte(threed_npc_table_offset(game_version_),plan.last_offset,value);
+    open_bus_=value;
+    extra=plan.extra_master_clocks;
+    return true;
+#else
+    (void)address;(void)length;(void)extra;return false;
+#endif
 }
 
 // ROM writes have no cartridge-storage effect, but still drive the CPU bus.
@@ -346,8 +453,10 @@ void SnesBus::write_byte(uint32_t address, uint8_t value) {
 uint8_t SnesBus::read_io_register(uint16_t address) {
     if (address >= 0x2100 && address <= 0x213f)
         return read_ppu_register(address);
-    if (address >= 0x2140 && address <= 0x217f)
+    if (address >= 0x2140 && address <= 0x217f) {
+        synchronize_audio();
         return audio_to_main_ports[address & 3];
+    }
     if (address == 0x2180) {
         auto value = work_ram[wram_address_];
         if (debug_read_wram)
@@ -422,11 +531,15 @@ uint8_t SnesBus::read_io_register(uint16_t address) {
 // actions. Arithmetic results become visible only after their pending delay,
 // while a DMA start performs transfers and accumulates CPU stall clocks.
 void SnesBus::write_io_register(uint16_t address, uint8_t value) {
+#ifdef EB_FAST_EVENT_SCHEDULER
+    hardware_event_cache_.invalidate();
+#endif
     if (address >= 0x2100 && address <= 0x213f) {
         write_ppu_register(address, value);
         return;
     }
     if (address >= 0x2140 && address <= 0x217f) {
+        synchronize_audio();
         main_to_audio_ports[address & 3] = value;
         return;
     }
@@ -719,6 +832,23 @@ void SnesBus::advance_master_clocks_with_refresh(unsigned clocks) {
 // CPU step cannot skip those events. All elapsed time, including refresh stalls,
 // is forwarded to the asynchronous APU exactly once at the end of this call.
 void SnesBus::advance_clocks(unsigned clocks, bool pause_for_refresh) {
+#ifdef EB_FAST_EVENT_SCHEDULER
+    if(fast_event_scheduler_&&hardware_event_cache_.admits(master_clocks_,completed_frames,clocks)) {
+        scanline_master_clock_+=clocks;
+        master_clocks_+=clocks;
+        if(autojoy_remaining_clocks_)autojoy_remaining_clocks_-=clocks;
+        // Forward exactly the same original instruction slice, at the same
+        // boundary. Optional APU batching coalesces these slices until a
+        // mailbox/observer barrier; interrupt, HDMA and refresh timing stays here.
+#ifdef EB_BATCH_APU_CLOCKS
+        advance_audio_time(clocks);
+#else
+        if(advance_audio_master_clocks)advance_audio_master_clocks(clocks);
+#endif
+        return;
+    }
+    hardware_event_cache_.invalidate();
+#endif
     unsigned elapsed = 0;
     while (clocks) {
         const unsigned old = scanline_master_clock_;
@@ -756,8 +886,10 @@ void SnesBus::advance_clocks(unsigned clocks, bool pause_for_refresh) {
         // Render from the register state for this line before HDMA prepares
         // the following line's effects. Visible output rows start at line 1.
         if (old < 1112 && scanline_master_clock_ >= 1112 && scanline_index_ <= 224) {
-            if (scanline_index_ >= 1)
+            if (scanline_index_ >= 1) {
+                runtime_timing::Scope timing(runtime_timing::Phase::Ppu);
                 render_scanline(scanline_index_ - 1);
+            }
             hdma_line();
         }
         if (scanline_master_clock_ == line_clocks) {
@@ -766,6 +898,7 @@ void SnesBus::advance_clocks(unsigned clocks, bool pause_for_refresh) {
             refresh_clock_ = unsigned(((master_clocks_ + 538) & ~uint64_t(7)) + 2 - master_clocks_);
             if (++scanline_index_ == 262) {
                 scanline_index_ = 0;
+                composition_policy_.completed(completed_frames);
                 ++completed_frames;
                 nmi_flag_ = false;
                 if (!(ppu_registers_[0] & 0x80))
@@ -773,8 +906,12 @@ void SnesBus::advance_clocks(unsigned clocks, bool pause_for_refresh) {
                 // The visible scanlines are complete before this frame boundary.
                 // Notify here, not after the CPU instruction: a DMA stall can
                 // cross several frames before control returns to the frontend.
-                if (on_presentation_frame)
+                if (on_presentation_frame) {
+#ifdef EB_BATCH_APU_CLOCKS
+                    synchronize_audio();
+#endif
                     on_presentation_frame(presentation_pixels(), presentation_width(), completed_frames);
+                }
             }
             if (scanline_index_ == 225) {
                 nmi_flag_ = true;
@@ -789,8 +926,16 @@ void SnesBus::advance_clocks(unsigned clocks, bool pause_for_refresh) {
                 irq_flag_ = true;
         }
     }
+#ifdef EB_BATCH_APU_CLOCKS
+    advance_audio_time(elapsed);
+#else
     if (advance_audio_master_clocks)
         advance_audio_master_clocks(elapsed);
+#endif
+#ifdef EB_FAST_EVENT_SCHEDULER
+    if(fast_event_scheduler_)
+        hardware_event_cache_.reset(master_clocks_,completed_frames,next_hardware_event_clocks());
+#endif
 }
 
 } // namespace eb

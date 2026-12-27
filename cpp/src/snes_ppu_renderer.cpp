@@ -1,9 +1,13 @@
 #include "eb/snes_bus.hpp"
+#include "eb/runtime_timing.hpp"
 
 #include <algorithm>
 
 #include "snes_ppu_constants.hpp"
 #include "planar_tile_row.hpp"
+#include "ppu_brightness.hpp"
+#include "native_ppu_color.hpp"
+#include "native_background_row.hpp"
 
 namespace eb {
 namespace {
@@ -64,7 +68,7 @@ PpuPixel SceneReadView::sample_background_pixel_miss(unsigned background_layer, 
     // Offset-per-tile, mode 7 and mosaic retain the scalar sampler.
     // A fine-scrolled tile can cross x=0/256. The native half may be a VRAM
     // patch while its offscreen continuation comes from the source world map.
-    auto* row_cache = tile_rows && mode <= 1 &&
+    auto* row_cache = tile_rows && (mode <= 1 || mode == 3) &&
         (!(ppu_registers[6] & (1 << background_layer)) || mosaic == 1)
         ? &tile_rows->layers[background_layer] : nullptr;
     const int raw_x = x + int(background_scroll_x[background_layer]);
@@ -235,9 +239,9 @@ PpuPixel SceneReadView::sample_mode7_pixel(unsigned background_layer, int x, uns
 // signed nine-bit x, scanline wrap, and hardware object/tile limits are kept
 // separate from output clipping so the host viewport does not create sprites.
 uint8_t SceneReadView::sample_sprite_pixels(unsigned y, std::span<PpuPixel> result, int origin,
-                                           int world_shift) const {
+                                           int world_shift, bool compose) const {
     if (object_scene)
-        if (const auto status = object_scene->try_native_sprite_pixels(*this, y, result, origin + world_shift))
+        if (const auto status = object_scene->try_native_sprite_pixels(*this, y, compose ? result : std::span<PpuPixel>{}, origin + world_shift))
             return *status;
     constexpr unsigned sizes[8][2][2] = {{{8, 8}, {16, 16}},   {{8, 8}, {32, 32}},   {{8, 8}, {64, 64}},
                                          {{16, 16}, {32, 32}}, {{16, 16}, {64, 64}}, {{32, 32}, {64, 64}},
@@ -269,11 +273,11 @@ uint8_t SceneReadView::sample_sprite_pixels(unsigned y, std::span<PpuPixel> resu
         if ((origin || result.size() != 256) && (x + int(width) <= 0 || x >= 256))
             continue;
         const unsigned attributes = object_attributes[object_address + 3], level = (attributes >> 4) & 3;
-        const int object_origin = origin + (world_shift && object_scene &&
+        const int object_origin = origin + (compose && world_shift && object_scene &&
             object_scene->owns_presentation_oam_part(x, object_attributes[object_address + 1],
                 object_attributes[object_address + 2], attributes, bool(extra_attributes >> 1), object_index)
                 ? world_shift : 0);
-        const auto host = host_sprites && object_scene && width == 16 && height == 16
+        const auto host = compose && host_sprites && object_scene && width == 16 && height == 16
             ? object_scene->host_oam_part(x, object_attributes[object_address + 1],
                                           object_attributes[object_address + 2], attributes,
                                           bool(extra_attributes >> 1), object_index)
@@ -288,12 +292,14 @@ uint8_t SceneReadView::sample_sprite_pixels(unsigned y, std::span<PpuPixel> resu
             row = height - 1 - row;
         const unsigned base = (ppu_registers[1] & 7) * 16384 +
                               ((attributes & 1) ? (((ppu_registers[1] >> 3) & 3) + 1) * 8192 : 0);
+        detail::PlanarTileRow sprite_row;
         for (unsigned col = 0; col < width; ++col) {
             const int px = x + int(col);
             if (!(col & 7) && px > -8 && px < 256 && ++tiles > 34) {
                 status |= 0x80;
                 break;
             }
+            if (!compose) continue; // Keep range/time-over evaluation, omit only pixel decoding.
             const int output_x = px - object_origin;
             if (output_x < 0 || output_x >= int(result.size()))
                 continue;
@@ -308,9 +314,7 @@ uint8_t SceneReadView::sample_sprite_pixels(unsigned y, std::span<PpuPixel> resu
                 const unsigned tile_index =
                     tile | ((object_attributes[object_address + 2] + sprite_pixel_x / 8) & 15);
                 const unsigned plane_address = base + tile_index * 32 + (row & 7) * 2;
-                for (unsigned plane = 0; plane < 4; ++plane)
-                    color |= ((video_ram[(plane_address + (plane / 2) * 16 + (plane & 1)) & 0xffff] >>
-                               (7 - (sprite_pixel_x & 7))) & 1) << plane;
+                color = sprite_row.sample(video_ram, plane_address, 4, sprite_pixel_x & 7);
             }
             // OAM order resolves overlap before BG priority comparison.
             if (color && result[output_x].priority < 0)
@@ -326,10 +330,11 @@ uint8_t SceneReadView::sample_sprite_pixels(unsigned y, std::span<PpuPixel> resu
 // Resolve main/subscreen winners first, then apply window clipping, color
 // arithmetic, and brightness. Presentation policy can choose which scenery
 // to sample, but it never changes these PPU registers or native composition.
-template <bool IncludeReference>
+template <bool IncludeReference, bool Margin>
 GameSceneRenderer::CompositePixel GameSceneRenderer::compose_pixel(
-    const SceneReadView &view, int x, unsigned y, const Pixel &object, bool margin) {
+    const SceneReadView &view, int x, unsigned y, const Pixel &object) {
     constexpr bool include_reference = IncludeReference;
+    constexpr bool margin = Margin;
     const bool outside_native = x < 0 || x >= 256;
     const bool outside_world =
         margin && presentation_world_map_ && (x < presentation_clip_left_ || x >= presentation_clip_right_);
@@ -476,8 +481,7 @@ GameSceneRenderer::CompositePixel GameSceneRenderer::compose_pixel(
         }
         const unsigned brightness = view.ppu_registers[0] & 15;
         const auto component = [brightness](unsigned value) {
-            const auto scaled = (value * brightness + 7) / 15;
-            return (scaled << 3) | (scaled >> 2);
+            return unsigned(detail::brightness_component(brightness, value));
         };
         return 0xff000000 | (component(color & 31) << 16) | (component((color >> 5) & 31) << 8) |
                component((color >> 10) & 31);
@@ -508,9 +512,146 @@ GameSceneRenderer::CompositePixel GameSceneRenderer::compose_pixel(
 
 uint32_t GameSceneRenderer::compose_presentation_pixel(const SceneReadView &view, int x, unsigned y,
                                                        const Pixel &object, bool margin) {
-    const auto pixel = presentation_effects_enabled_ ? compose_pixel<true>(view, x, y, object, margin)
-                                                     : compose_pixel<false>(view, x, y, object, margin);
-    return pixel.actual;
+    if (margin)
+        return presentation_effects_enabled_ ? compose_pixel<true, true>(view, x, y, object).actual
+                                             : compose_pixel<false, true>(view, x, y, object).actual;
+    return presentation_effects_enabled_ ? compose_pixel<true, false>(view, x, y, object).actual
+                                         : compose_pixel<false, false>(view, x, y, object).actual;
+}
+
+// Resolve feature switches once per row. Margin=false lets the compiler remove
+// widescreen sampling, camera shifts and moved-window branches from native pixels.
+void GameSceneRenderer::compose_native_scanline(const SceneReadView& view, unsigned y,
+                                               std::span<const PpuPixel, 256> objects,
+                                               std::span<std::uint32_t, 256> output) {
+#ifdef EB_FAST_NATIVE_COMPOSITION
+    const auto& regs=view.ppu_registers;
+    const unsigned enabled=regs[0x2c];
+    // Only main-screen winners can enter colour math. Preserve backdrop and
+    // operation bits, but discard enables for unreachable background/OBJ layers.
+    const unsigned math=regs[0x31]&(enabled|0xe0);
+    const bool identity_math=!(math&0x3f) || (!(regs[0x30]&2)&&view.fixed_color==0&&!(math&0x40));
+    // No colour-window clipping or effective colour math: only the main
+    // screen contributes. All modes can use this simpler priority buffer;
+    // non-tiled modes keep the canonical sampler inside the row emitter.
+    if(fast_native_composition_&&!presentation_effects_enabled_&&
+       !(enabled&regs[0x2e])&&!(regs[0x30]&0xf0)&&identity_math) {
+        ++fast_native_rows_;
+        const unsigned brightness=regs[0]&15;
+        if(!brightness) {std::fill(output.begin(),output.end(),0xff000000);return;}
+        std::array<std::uint16_t,256> colors;
+        std::array<std::int8_t,256> priorities;
+        colors.fill(view.palette(0));priorities.fill(-1);
+        for(unsigned layer=0;layer<4;++layer) {
+            if(!(enabled&(1u<<layer)))continue;
+            detail::emit_native_background_row(view,layer,y+1,[&](unsigned x,std::uint16_t color,int priority) {
+                if(priority>priorities[x]) {
+                    colors[x]=color;priorities[x]=std::int8_t(priority);
+                }
+            });
+        }
+        for(unsigned x=0;x<256;++x) {
+            const auto color=(enabled&16)&&objects[x].priority>priorities[x]?objects[x].color:colors[x];
+            output[x]=0xff000000 |
+                (unsigned(detail::brightness_component(brightness,color&31))<<16) |
+                (unsigned(detail::brightness_component(brightness,(color>>5)&31))<<8) |
+                 unsigned(detail::brightness_component(brightness,(color>>10)&31));
+        }
+        return;
+    }
+
+    // The gas-station static adds one tiled background to another.
+    // With a single layer per screen, neither screen needs a priority buffer.
+    if (fast_native_composition_ && !presentation_effects_enabled_ &&
+        (regs[5] & 7) == 3 && (enabled & 31) == 1 && (regs[0x2d] & 31) == 2 &&
+        (regs[0x30] & 0xf2) == 2 && math == 1 &&
+        !(regs[0x2e] & 1) && !(regs[0x2f] & 2)) {
+        ++fast_native_rows_;
+        const unsigned brightness = regs[0] & 15;
+        if (!brightness) {
+            std::fill(output.begin(), output.end(), 0xff000000);
+            return;
+        }
+
+        constexpr unsigned transparent = 0x8000;
+        std::array<std::uint16_t, 256> main, sub;
+        main.fill(transparent);
+        sub.fill(view.fixed_color);
+        detail::emit_native_background_row(view, 0, y + 1,
+            [&](unsigned x, std::uint16_t color, int) { main[x] = color; });
+        detail::emit_native_background_row(view, 1, y + 1,
+            [&](unsigned x, std::uint16_t color, int) { sub[x] = color; });
+        const unsigned backdrop = view.palette(0);
+        for (unsigned x = 0; x < 256; ++x) {
+            const unsigned color = main[x] == transparent
+                ? backdrop : detail::native_mix_color(main[x], sub[x], 0);
+            output[x] = 0xff000000 |
+                (unsigned(detail::brightness_component(brightness, color & 31)) << 16) |
+                (unsigned(detail::brightness_component(brightness, (color >> 5) & 31)) << 8) |
+                unsigned(detail::brightness_component(brightness, (color >> 10) & 31));
+        }
+        return;
+    }
+
+    // Broader native path for windowed and colour-math scenes.
+    if(fast_native_composition_&&!presentation_effects_enabled_) {
+        ++fast_native_rows_;
+        const unsigned brightness=regs[0]&15;
+        if(!brightness) {std::fill(output.begin(),output.end(),0xff000000);return;}
+        const bool need_sub=(regs[0x30]&2)&&(math&0x3f)&&((regs[0x30]>>4)&3)!=3;
+        const unsigned clip=regs[0x30]>>6,prevent=(regs[0x30]>>4)&3;
+        const bool needs_windows=(regs[0x2c]&regs[0x2e])||
+            (need_sub&&(regs[0x2d]&regs[0x2f]))||clip==1||clip==2||prevent==1||prevent==2;
+        std::array<std::uint8_t,256> windows{};
+        if(needs_windows) {
+            const auto regions=detail::native_window_regions(regs);
+            for(unsigned x=0;x<256;++x) {
+                const unsigned region=unsigned(x>=regs[0x26]&&x<=regs[0x27]) |
+                    (unsigned(x>=regs[0x28]&&x<=regs[0x29])<<1);
+                windows[x]=regions[region];
+            }
+        }
+        std::array<detail::NativeColorPixel,256> main,sub;
+        main.fill({view.palette(0),-1,5,true});
+        sub.fill({view.fixed_color,-1,5,true});
+        for(unsigned layer=0;layer<5;++layer) {
+            const unsigned bit=1u<<layer;
+            const bool main_enabled=regs[0x2c]&bit,sub_enabled=need_sub&&(regs[0x2d]&bit);
+            if(!main_enabled&&!sub_enabled)continue;
+            const bool main_masked=regs[0x2e]&bit,sub_masked=regs[0x2f]&bit;
+            const auto emit = [&](unsigned x,const PpuPixel& pixel) {
+                if(pixel.priority<0)return;
+                const bool masked=windows[x]&bit;
+                if(main_enabled&&!(main_masked&&masked)&&pixel.priority>main[x].priority)
+                    main[x]=detail::native_color_pixel(pixel);
+                if(sub_enabled&&!(sub_masked&&masked)&&pixel.priority>sub[x].priority)
+                    sub[x]=detail::native_color_pixel(pixel);
+            };
+            if(layer==4) {
+                for(unsigned x=0;x<256;++x)emit(x,objects[x]);
+            } else detail::emit_native_background_row(view,layer,y+1,[&](unsigned x,std::uint16_t color,int priority) {
+                emit(x,PpuPixel{color,priority,layer,true,256});
+            });
+        }
+        if(regs[0x30]&2) {
+            for(unsigned x=0;x<256;++x)
+                output[x]=detail::finish_native_color(main[x],sub[x],regs[0x30],math,
+                                                     view.fixed_color,brightness,windows[x]&32);
+        } else {
+            detail::finish_native_fixed_row(main,regs[0x30],math,view.fixed_color,brightness,
+                                            windows,output,native_fixed_colors_);
+        }
+        return;
+    }
+#endif
+    ++canonical_native_rows_;
+    if (presentation_effects_enabled_) {
+        for (unsigned x = 0; x < 256; ++x)
+            output[x] = compose_pixel<true, false>(view, x, y, objects[x]).actual;
+    } else {
+        for (unsigned x = 0; x < 256; ++x)
+            output[x] = compose_pixel<false, false>(view, x, y, objects[x]).actual;
+    }
 }
 
 // Always produce the canonical 256-pixel scanline first. Only this native
@@ -519,16 +660,24 @@ void SnesBus::render_scanline(unsigned y) {
     BackgroundTileRows rows;
     auto view = scene_view();
     view.tile_rows = &rows;
+    runtime_timing::Scope state_timing(runtime_timing::Phase::PpuState);
     scene_renderer_.begin_scanline(view, y);
+    if (!composition_policy_.compose(completed_frames)) {
+        if (!(ppu_registers_[0] & 0x80) && ((ppu_registers_[0x2c] | ppu_registers_[0x2d]) & 16))
+            sprite_status_ |= view.sample_sprite_pixels(y, {}, 0, 0, false);
+        // begin_scanline still latches scene/ownership state. Native pixels hold
+        // the last composed picture. Wide/effect/direct modes are rejected.
+        return;
+    }
+    runtime_timing::Scope compose_timing(runtime_timing::Phase::PpuCompose);
     if (ppu_registers_[0] & 0x80) {
         std::fill_n(native_framebuffer.begin() + y * 256, 256, 0xff000000);
     } else {
         std::array<PpuPixel, 256> objects{};
         if ((ppu_registers_[0x2c] | ppu_registers_[0x2d]) & 16)
             sprite_status_ |= view.sample_sprite_pixels(y, objects, 0);
-        for (unsigned x = 0; x < 256; ++x)
-            native_framebuffer[y * 256 + x] =
-                scene_renderer_.compose_presentation_pixel(view, x, y, objects[x], false);
+        scene_renderer_.compose_native_scanline(view, y, objects,
+            std::span<std::uint32_t, 256>(native_framebuffer.data() + y * 256, 256));
     }
     scene_renderer_.render_presentation_margins(view, y);
     // Source capture changes sampling policy temporarily; it has its own tile cache.

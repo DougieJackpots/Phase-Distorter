@@ -1,6 +1,7 @@
 #pragma once
 
 #include "eb/scene_read_view.hpp"
+#include "eb/native_color_cache.hpp"
 #include "eb/direct_scene_capture.hpp"
 #include "eb/native/sprite_resources.hpp"
 #include "eb/native/sprite_fragment.hpp"
@@ -120,6 +121,14 @@ class GameSceneRenderer {
     std::vector<std::uint64_t> host_sprite_generations() const;
     uint32_t compose_presentation_pixel(const SceneReadView &view, int x, unsigned y, const PpuPixel &object,
                                         bool margin);
+    std::array<std::uint64_t,2> native_composition_counts() const { return {fast_native_rows_,canonical_native_rows_}; }
+    void set_fast_native_composition(bool enabled) { fast_native_composition_=enabled; }
+    void compose_native_scanline(const SceneReadView& view, unsigned y,
+                                 std::span<const PpuPixel, 256> objects,
+                                 std::span<std::uint32_t, 256> output);
+    bool supports_composition_stride() const {
+        return requested_presentation_width_ == 256 && !presentation_effects_enabled_ && !direct_capture_.enabled();
+    }
     void render_presentation_margins(const SceneReadView &view, unsigned y);
     void enable_direct_rendering(bool enabled) { direct_capture_.enable(enabled); }
     void capture_direct_scanline(const SceneReadView& view, unsigned y) { direct_capture_.scanline(view, *this, y); }
@@ -139,6 +148,9 @@ class GameSceneRenderer {
     double presentation_frame_aspect_ = 0;
     std::vector<uint32_t> presentation_framebuffer_;
     bool presentation_effects_enabled_ = false;
+    bool fast_native_composition_ = true;
+    detail::NativeFixedColorCache native_fixed_colors_;
+    std::uint64_t fast_native_rows_=0,canonical_native_rows_=0;
     std::vector<uint8_t> presentation_effect_mask_;
     std::vector<uint32_t> presentation_effect_reference_;
     std::vector<uint8_t> presentation_unfiltered_mask_;
@@ -271,9 +283,8 @@ class GameSceneRenderer {
         uint32_t actual, reference;
     };
     static_assert(sizeof(CompositePixel) == 8 && std::is_trivial_v<CompositePixel>);
-    template <bool IncludeReference>
-    CompositePixel compose_pixel(const SceneReadView &view, int x, unsigned y, const Pixel &object,
-                                 bool margin);
+    template <bool IncludeReference, bool Margin>
+    CompositePixel compose_pixel(const SceneReadView &view, int x, unsigned y, const Pixel &object);
     void prepare_presentation_effects(const SceneReadView &view);
     void resize_presentation_width(const SceneReadView &view, unsigned width);
     void prepare_presentation_scene(const SceneReadView &view);

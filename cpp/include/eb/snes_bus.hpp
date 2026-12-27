@@ -1,5 +1,8 @@
 #pragma once
+#include "eb/apu_clock_batch.hpp"
 #include "eb/photosensitivity_filter.hpp"
+#include "eb/composition_policy.hpp"
+#include "eb/core_fastpaths.hpp"
 
 #include "eb/game_version.hpp"
 #include "eb/game_scene_renderer.hpp"
@@ -37,6 +40,24 @@ class SnesBus {
     // Reads and writes are observable hardware operations, not inspection APIs:
     // reads can acknowledge interrupts, advance ports, and update open bus.
     uint8_t read_byte(uint32_t address);
+    // Discarded, side-effect-free ROM fetches only. Declines observers, mirrors,
+    // I/O and bank-wrap cases so those retain individual bus reads.
+    void set_core_fast_paths(bool memory,bool scheduler,bool composition=true) {
+        fast_memory_access_=memory;fast_event_scheduler_=scheduler;hardware_event_cache_.invalidate();
+        scene_renderer_.set_fast_native_composition(composition);
+    }
+    static unsigned compiled_core_fast_paths() noexcept;
+    static bool compiled_fast_hook_dispatch() noexcept;
+    static bool compiled_apu_batching() noexcept;
+    void begin_audio_batch();
+    void end_audio_batch();
+    void cancel_audio_batch() noexcept;
+    void synchronize_audio();
+    std::uint64_t apu_clock_callback_calls() const { return apu_clock_batch_.callback_calls(); }
+    std::uint64_t apu_batched_updates() const { return apu_clock_batch_.batches_started(); }
+
+    auto native_composition_counts() const { return scene_renderer_.native_composition_counts(); }
+    bool try_fetch_rom_instruction(std::uint32_t address,unsigned length,unsigned& extra_master_clocks);
     void write_byte(uint32_t address, uint8_t value);
 #ifdef EB_GAMEPLAY_AUDIT
     // Verification-only ordered CPU/DMA/HDMA bus accesses; never changes state.
@@ -124,11 +145,23 @@ class SnesBus {
     // temporarily uses 256; its first visible row restores the requested width
     // on exit. Authored map sector boundaries
     // constrain the displayed scenery; window/HUD layers remain centered.
+    void set_composition_stride(unsigned stride) {
+        if (stride > 1 && !scene_renderer_.supports_composition_stride())
+            throw std::invalid_argument("Composition skipping requires native width, effects off and direct rendering off");
+        composition_policy_.set_stride(stride);
+    }
+    CompositionStats composition_stats() const { return composition_policy_.stats(); }
     void set_presentation_width(unsigned width) {
+        if (composition_policy_.stride() > 1 && width != 256)
+            throw std::invalid_argument("Composition skipping requires width 256");
         scene_renderer_.set_presentation_width(scene_view(), width);
     }
     unsigned presentation_width() const { return scene_renderer_.presentation_width(); }
-    void set_direct_rendering_enabled(bool enabled) { scene_renderer_.enable_direct_rendering(enabled); }
+    void set_direct_rendering_enabled(bool enabled) {
+        if (enabled && composition_policy_.stride() > 1)
+            throw std::invalid_argument("Direct rendering requires composition stride 1");
+        scene_renderer_.enable_direct_rendering(enabled);
+    }
     std::shared_ptr<const DirectSceneFrame> direct_scene() const { return scene_renderer_.direct_scene(); }
     std::span<const uint32_t> presentation_pixels() const {
         return scene_renderer_.presentation_pixels(native_framebuffer);
@@ -146,6 +179,8 @@ class SnesBus {
     // Both spans match the presentation canvas, or are empty while disabled.
     // Consume them inside on_presentation_frame before another frame starts.
     void set_presentation_effects_enabled(bool enabled) {
+        if (enabled && composition_policy_.stride() > 1)
+            throw std::invalid_argument("Presentation effects require composition stride 1");
         scene_renderer_.set_presentation_effects_enabled(scene_view(), enabled);
     }
     std::span<const uint8_t> presentation_effect_mask() const {
@@ -188,6 +223,8 @@ class SnesBus {
 
   private:
     friend struct RuntimeStateAudit;
+    void advance_audio_time(unsigned clocks);
+    ApuClockBatch apu_clock_batch_;
     const GameVersion game_version_;
     const bool restore_threed_npcs_;
     const SourceProfile *source_profile_;
@@ -237,6 +274,9 @@ class SnesBus {
     bool pending_divide_ = false;
     uint8_t sprite_status_ = 0;
     GameSceneRenderer scene_renderer_;
+    CompositionPolicy composition_policy_;
+    detail::HardwareEventCache hardware_event_cache_;
+    bool fast_memory_access_=true,fast_event_scheduler_=true;
     SceneReadView scene_view() const;
     unsigned next_hardware_event_clocks() const;
 
