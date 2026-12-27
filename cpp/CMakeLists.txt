@@ -368,7 +368,7 @@ if(EB_BUILD_VITA)
     target_compile_options(eb_vita PRIVATE -O3 -fomit-frame-pointer)
     target_link_options(eb_vita PRIVATE -Wl,--gc-sections)
     target_include_directories(eb_vita PRIVATE include)
-    target_compile_definitions(eb_vita PRIVATE SDL_MAIN_HANDLED
+    target_compile_definitions(eb_vita PRIVATE SDL_MAIN_HANDLED EB_VITA_PLATFORM=1
         "EB_VITA_BUILD_TYPE=\"$<CONFIG>\""
         EB_VITA_COMPACT_SPC_DISPATCH=$<BOOL:${EB_COMPACT_SPC_DISPATCH}>)
     target_link_libraries(eb_vita PRIVATE
@@ -376,7 +376,9 @@ if(EB_BUILD_VITA)
         SceAppMgr_stub SceAppUtil_stub SceAudio_stub SceAudioIn_stub
         SceCommonDialog_stub SceCtrl_stub SceDisplay_stub SceGxm_stub
         SceHid_stub SceIofilemgr_stub SceMotion_stub ScePower_stub
-        SceProcessmgr_stub SceSysmodule_stub SceTouch_stub pthread m)
+        # Keep VitaSDK's pthread-embedded symbols visible to libstdc++'s gthread probe.
+        -Wl,--whole-archive pthread -Wl,--no-whole-archive
+        SceProcessmgr_stub SceSysmodule_stub SceKernelThreadMgr_stub SceTouch_stub m)
     add_dependencies(eb_vita eb_generate)
     vita_create_self(eboot.bin eb_vita)
     vita_create_vpk(PhaseDistorter.vpk DPDJ00001 eboot.bin

@@ -719,3 +719,22 @@ compiled out, so it cannot establish the current subsystem split. Sampled timing
 includes measurement overhead; whole-update distributions include mostly
 uninstrumented frames. Compare guarded/unguarded builds using the same route
 and timing setting. Use `CORE_TIMING=OFF` for the final performance build.
+
+
+### Multicore execution and automated Vita builds
+
+The default Vita configuration uses bounded worker queues:
+
+- CPU 0 runs SNES simulation, including cycle-sensitive SPC/APU clocking and DSP synthesis.
+- CPU 1 prepares an owned copy of each completed 256×224 framebuffer. SDL upload and presentation remain on the main thread.
+- CPU 2 submits completed PCM packets to the SDL audio queue. Audio synthesis is not moved off the simulation timeline.
+
+Set multicore=0 in ux0:data/PhaseDistorter/performance.cfg or launch with
+--single-threaded to use the original synchronous path. APU clock batching
+is retained in both modes.
+
+The Vita VPK GitHub Actions workflow runs host queue-contract tests, builds
+the VPK with the official vitasdk/vitasdk:2026.08 container, and uploads
+PhaseDistorter.vpk as a workflow artifact. Open the workflow run's Artifacts
+section to download it. The worker tests do not replace testing the VPK on
+a physical Vita.

@@ -1,55 +1,43 @@
 # Vita port status
 
-Last updated: initial SDL2 frontend implementation on `vita-port`.
+## Implemented
 
-## Repository and implementation progress
+- Vita SDL2 frontend using the existing shared SNES core.
+- Existing APU clock-batching optimisation retained.
+- Bounded graphics preparation worker pinned to Vita user CPU 1.
+- Bounded PCM submission worker pinned to Vita user CPU 2.
+- SNES simulation, SPC/APU clocks and DSP synthesis remain ordered on CPU 0.
+- Main-thread affinity is pinned to CPU 0 when multicore mode is enabled.
+- Original synchronous path remains selectable with multicore=0 or --single-threaded.
+- VitaSDK pthread initialization and force-link workaround for libstdc++ std::thread support.
+- Host contract tests for frame integrity and PCM packet delivery.
+- GitHub Actions workflow builds a VPK in the official VitaSDK container and uploads it.
 
-- [x] Dedicated `vita-port` branch created from `main`; desktop branch untouched.
-- [x] Existing C++20 core and desktop frontend boundaries identified.
-- [x] Existing SNES framebuffer dimensions identified: 256x224.
-- [x] Existing DSP output identified: 32 kHz signed 16-bit stereo.
-- [x] Optional `EB_BUILD_VITA` CMake target added; desktop frontend remains independently selectable.
-- [x] Dedicated VitaSDK CMake project and build script added.
-- [x] Initial SDL2 Vita frontend added: framebuffer presentation, Vita button mapping, audio queue, asset-pack loading, and SRAM persistence.
-- [x] Vita build and asset-transfer instructions documented.
-- [ ] VitaSDK cross-build and compiler/linker fixes.
-- [ ] Verify SDL2 Vita renderer and audio backend behavior.
-- [ ] Verify asset-pack and save-file filesystem behavior on device.
-- [ ] Verify VPK installation and launch on physical Vita.
-- [ ] Profile frame pacing, memory use, audio underruns, and suspend/resume on hardware.
+## Multicore architecture
 
-## Current architecture
-
-The Vita frontend deliberately does **not** use the desktop OpenGL/ImGui
-frontend or vitaGL. It uses SDL2's 2D renderer to upload the existing 256x224
-ARGB framebuffer and preserve its 8:7 aspect ratio on the 960x544 display.
-Vita controller input is read through `SceCtrl`; the shared `GameSession`,
-asset validation, native sprite runtime, DSP, and audio queue are reused.
-
-The VPK contains the application only. It does not include a ROM or game data.
-A user-created `.ebpak` made by the desktop importer must be copied to
-`ux0:data/PhaseDistorter/game.ebpak`. SRAM is stored at
-`ux0:data/PhaseDistorter/game.srm`.
+The graphics worker copies completed 256×224 framebuffer data into bounded,
+owned staging slots. The main thread waits for the preceding prepared frame
+before uploading it through SDL. The audio worker accepts completed PCM
+packets and submits them to the device queue. It does not synthesize samples
+or advance APU clocks.
 
 ## Build
 
-With VitaSDK, its SDL2 port, CMake, Python 3, and cc65 (`ca65`/`ld65`)
-installed, set `VITASDK` and run:
+With VitaSDK, SDL2, CMake, Python 3 and cc65 installed, run:
 
-```sh
-bash vita/build.sh
-```
+    bash vita/build.sh
 
-The script has not yet been run in a VitaSDK environment. No ELF, SELF, or VPK
-has been produced or tested at this point.
+The GitHub Actions workflow performs this build on pushes to main and vita-*
+branches, on pull requests targeting main, and on manual dispatch. The
+generated PhaseDistorter.vpk is uploaded as a workflow artifact.
 
-## Remaining acceptance criteria
+## Still requires real-device validation
 
-- VPK installs and launches on a physical PS Vita.
-- Missing assets produce a useful setup message.
-- A supported user-imported asset pack loads correctly.
-- Rendering is stable and undistorted at the Vita display resolution.
-- All controls map correctly, including face buttons and shoulder buttons.
-- Audio plays without underruns or drift during normal gameplay.
-- SRAM survives clean exit and relaunch.
-- Desktop builds remain unaffected.
+- Confirm the CI cross-build produces an installable VPK.
+- Install and launch on a physical PS Vita.
+- Verify controls, display, sound, save persistence, suspend/resume and
+  sustained performance under gameplay.
+- Compare multicore and --single-threaded modes on device.
+
+A successful host queue test is not proof of a successful VitaSDK build or a
+working VPK. The physical-device acceptance criteria remain open until tested.

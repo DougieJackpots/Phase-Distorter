@@ -6,11 +6,24 @@
 #include "generated_assets.hpp"
 #include "eb/input_replay.hpp"
 #include "performance_options.hpp"
+#include "multicore_pipeline.hpp"
 #include <array>
 
 #include <SDL.h>
 #include <psp2/ctrl.h>
 #include <psp2/power.h>
+#ifdef EB_VITA_PLATFORM
+#include <pthread.h>
+#include <reent.h>
+
+// VitaSDK's pthread-embedded needs its main-thread state initialized before
+// libstdc++ starts worker threads or probes its thread-aware runtime.
+extern "C" void __sinit(struct _reent*);
+__attribute__((constructor(101))) static void initialize_vita_pthreads() {
+    pthread_init();
+    __sinit(_REENT);
+}
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -277,7 +290,7 @@ int main(int argc, char** argv) {
         performance.output << "fast_core_compiled_mask=" << session.compiled_core_fast_paths()
             << " apu_clock_batching=" << session.compiled_apu_batching() << " fast_hook_dispatch=" << session.compiled_fast_hook_dispatch() << " fast_composition_requested=" << options.fast_composition << " fast_memory_requested=" << options.fast_memory << " fast_scheduler_requested=" << options.fast_scheduler << " compact_spc_dispatch=" << EB_VITA_COMPACT_SPC_DISPATCH << " build_configuration=" << EB_VITA_BUILD_TYPE
             << " session_unit_optimisation=" << session.session_unit_optimised()
-            << " dsp_unit_optimisation=" << session.dsp_unit_optimised() << '\n';
+            << " dsp_unit_optimisation=" << session.dsp_unit_optimised() << " multicore=" << options.multicore << '\n';
         performance.output.flush();
 
         std::unique_ptr<eb::DeviceAudioQueue> audio;
@@ -287,9 +300,50 @@ int main(int argc, char** argv) {
             std::cerr << "Audio disabled: " << error.what() << '\n';
         }
 
-        // Producer and consumer exchange their retained buffers each frame.
+        // Emulation and APU clocks remain ordered on CPU 0. Workers only stage
+        // completed frames and deliver already-synthesised PCM.
+        std::unique_ptr<vita::FramePreparationWorker> graphics_worker;
+        std::unique_ptr<vita::AudioSubmissionWorker> audio_worker;
+        if (options.multicore) {
+            graphics_worker = std::make_unique<vita::FramePreparationWorker>(SCE_KERNEL_CPU_MASK_USER_1);
+            if (audio) {
+                auto* output = audio.get();
+                audio_worker = std::make_unique<vita::AudioSubmissionWorker>(
+                    [output](std::span<const std::int16_t> samples) { output->append(samples); },
+                    SCE_KERNEL_CPU_MASK_USER_2);
+            }
+            const int affinity = sceKernelChangeThreadCpuAffinityMask(
+                sceKernelGetThreadId(), SCE_KERNEL_CPU_MASK_USER_0);
+            if (affinity < 0)
+                throw std::runtime_error("Could not reserve Vita CPU core 0 for SNES simulation.");
+            performance.output << "multicore_workers=enabled simulation_cpu=0 graphics_cpu=1 audio_cpu="
+                << (audio_worker ? "2" : (audio ? "unavailable" : "disabled"))
+                << " apu_dsp_threaded=0 framebuffer_staging=1 audio_delivery_threaded="
+                << bool(audio_worker) << '\n';
+        } else {
+            performance.output << "multicore_workers=disabled single_threaded_baseline=1\n";
+        }
+        performance.output.flush();
+
         std::vector<std::int16_t> audio_samples;
         audio_samples.reserve(2048);
+        int pending_graphics_frame = -1;
+
+        const auto upload_and_present = [&](const std::uint32_t* pixels) {
+            const auto upload_start = Clock::now();
+            if (SDL_UpdateTexture(texture.get(), nullptr, pixels,
+                                  game_width * sizeof(std::uint32_t)) != 0)
+                throw std::runtime_error(std::string("Framebuffer upload failed: ") + SDL_GetError());
+            const auto present_start = Clock::now();
+            performance.upload.add(milliseconds(upload_start, present_start));
+            SDL_SetRenderDrawColor(renderer.get(), 0, 0, 0, 255);
+            SDL_RenderClear(renderer.get());
+            SDL_RenderCopy(renderer.get(), texture.get(), nullptr, nullptr);
+            SDL_RenderPresent(renderer.get());
+            const auto completed = Clock::now();
+            performance.present.add(milliseconds(present_start, completed));
+            return completed;
+        };
 
         // Use one host clock and avoid unbounded presentation catch-up.
         eb::FramePacer pacer(eb::FramePacer::Clock::now());
@@ -330,23 +384,30 @@ int main(int argc, char** argv) {
             performance.fast_ppu_rows+=native_rows[0]-previous_native_rows[0];
             performance.canonical_ppu_rows+=native_rows[1]-previous_native_rows[1];
             previous_native_rows=native_rows;
-            session.take_audio_samples(audio_samples);
-            if (audio)
-                audio->append(audio_samples);
+            if (audio_worker) {
+                const int packet = audio_worker->acquire();
+                session.take_audio_samples(audio_worker->samples(packet));
+                audio_worker->submit(packet);
+            } else {
+                session.take_audio_samples(audio_samples);
+                if (audio)
+                    audio->append(audio_samples);
+            }
 
             const auto upload_start = Clock::now();
             performance.audio.add(milliseconds(audio_start, upload_start));
-            const auto pixels = session.native_pixels();
-            if (SDL_UpdateTexture(texture.get(), nullptr, pixels.data(), game_width * sizeof(std::uint32_t)) != 0)
-                throw std::runtime_error(std::string("Framebuffer upload failed: ") + SDL_GetError());
-            const auto present_start = Clock::now();
-            performance.upload.add(milliseconds(upload_start, present_start));
-            SDL_SetRenderDrawColor(renderer.get(), 0, 0, 0, 255);
-            SDL_RenderClear(renderer.get());
-            SDL_RenderCopy(renderer.get(), texture.get(), nullptr, nullptr);
-            SDL_RenderPresent(renderer.get());
-            const auto save_start = Clock::now();
-            performance.present.add(milliseconds(present_start, save_start));
+            auto save_start = upload_start;
+            if (graphics_worker) {
+                const int current_frame = graphics_worker->submit(session.native_pixels(), session.frames());
+                if (pending_graphics_frame >= 0) {
+                    const auto prepared = graphics_worker->wait(pending_graphics_frame);
+                    save_start = upload_and_present(prepared.pixels);
+                    graphics_worker->release(prepared.slot);
+                }
+                pending_graphics_frame = current_frame;
+            } else {
+                save_start = upload_and_present(session.native_pixels().data());
+            }
             if (options.save_enabled && save_start - last_save >= std::chrono::seconds(10)) {
                 if (write_save(session)) {
                     ++performance.saves;
@@ -370,6 +431,16 @@ int main(int argc, char** argv) {
             performance.frames += frames;
             performance.report(now);
         }
+        if (graphics_worker && pending_graphics_frame >= 0) {
+            const auto prepared = graphics_worker->wait(pending_graphics_frame);
+            (void)upload_and_present(prepared.pixels);
+            graphics_worker->release(prepared.slot);
+            pending_graphics_frame = -1;
+        }
+        if (audio_worker)
+            audio_worker->drain();
+        graphics_worker.reset();
+        audio_worker.reset();
         performance.report(Clock::now(), true);
 
         if (options.save_enabled) write_save(session);
