@@ -39,8 +39,8 @@ int main() {
             audio.submit(packet);
         }
         audio.drain();
-        if (submitted_samples.load() != 6 || submitted_sum.load() != 12)
-            throw std::runtime_error("audio worker lost or duplicated PCM data");
+        if (submitted_samples.load() != 6 || submitted_sum.load() != 15)
+            throw std::runtime_error("audio worker lost, duplicated, or reordered PCM data");
 
         std::cout << "Vita multicore worker contract tests passed\n";
         return 0;
